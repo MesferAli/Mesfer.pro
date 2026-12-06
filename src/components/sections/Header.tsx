@@ -15,6 +15,7 @@ export function Header() {
     { label: t.nav.expertise, href: `${prefix}/#expertise` },
     { label: t.nav.experience, href: `${prefix}/experience` },
     { label: t.nav.insights, href: `${prefix}/insights` },
+    { label: isRTL ? 'الأبحاث والتقارير' : 'Research', href: '/research' },
     { label: t.nav.initiatives, href: `${prefix}/#initiatives` },
     { label: t.nav.contributions, href: `${prefix}/#contributions` },
     { label: t.nav.contact, href: `${prefix}/#contact` },

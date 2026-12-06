@@ -29,6 +29,9 @@ export default function sitemap(): MetadataRoute.Sitemap {
     ...localizedEntries('/', '/ar'),
     ...localizedEntries('/experience', '/ar/experience'),
     ...localizedEntries('/insights', '/ar/insights'),
+    { url: `${SITE_URL}/research` },
+    { url: `${SITE_URL}/research/eiam-001`, lastModified: '2026-12-06' },
+    { url: `${SITE_URL}/research/methodology` },
   ]
 
   for (const post of getAllInsights()) {
