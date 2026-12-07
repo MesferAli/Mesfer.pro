@@ -86,7 +86,7 @@ export default function InsightPostClient({ slug }: { slug: string }) {
   const content = post.content[language]
   const dateStr = new Date(post.date).toLocaleDateString(
     language === 'ar' ? 'ar-SA' : 'en-US',
-    { year: 'numeric', month: 'long', day: 'numeric' },
+    { year: 'numeric', month: 'long', day: 'numeric', timeZone: 'UTC' },
   )
   const insightsPath = language === 'ar' ? '/ar/insights' : '/insights'
 

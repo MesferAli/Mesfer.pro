@@ -1,0 +1,117 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { randomBytes, createHash } from 'node:crypto'
+import { NextRequest } from 'next/server'
+import { marketPool } from '../src/lib/market-db'
+import { authorized, exportResponses, isOpen, purgeExpired, rateLimit, saveResponse } from '../src/lib/market-store'
+import { questions, version } from '../src/lib/market-survey'
+import { GET, POST } from '../src/app/api/research/digital-market-2029/route'
+
+test('isolated PostgreSQL integration checks (test batch deleted in finally)', async (t) => {
+  const db = marketPool()
+  const study = 'test-' + randomBytes(12).toString('hex')
+  const code = randomBytes(16).toString('hex')
+  const digest = createHash('sha256').update(code).digest('hex')
+  const answers = Object.fromEntries(questions.filter(q => q.options).map(q => [q.id, q.max ? [q.options![0]] : q.options![0]]))
+  const body = { answers, consent: true, version, invite: code }
+  const admin = randomBytes(32).toString('hex')
+  const oldOpen = process.env.SURVEY_COLLECTION_OPEN
+  const oldAdmin = process.env.SURVEY_ADMIN_TOKEN
+  try {
+    await db.query(
+      `INSERT INTO market_studies (id,phase,collection_open,privacy_reviewed,contact_verified,retention_verified,delete_after)
+       VALUES ($1,'test',true,true,true,true,now()+interval '1 hour')`, [study],
+    )
+    await db.query('INSERT INTO market_invites (study_id,digest) VALUES ($1,$2)', [study, digest])
+    await t.test('invalid invitation rejected without storing a response', async () => {
+      assert.equal((await saveResponse(db, study, true, { ...body, invite: randomBytes(16).toString('hex') })).status, 403)
+      assert.equal((await exportResponses(db, study)).length, 0)
+    })
+    await t.test('atomic one-time save under 12 concurrent requests', async () => {
+      const results = await Promise.all(Array.from({ length: 12 }, () => saveResponse(db, study, true, body)))
+      assert.equal(results.filter(r => r.status === 201).length, 1)
+      assert.equal(results.filter(r => r.status === 409).length, 11)
+      assert.equal((await exportResponses(db, study)).length, 1)
+    })
+    await t.test('reused invitation rejected', async () => {
+      assert.equal((await saveResponse(db, study, true, body)).status, 409)
+    })
+    await t.test('no invitation code/hash or identity metadata stored with response', async () => {
+      const rows = await exportResponses(db, study)
+      assert.equal(rows.length, 1)
+      const serialized = JSON.stringify(rows)
+      assert.ok(!serialized.includes(code))
+      assert.ok(!serialized.includes(digest))
+      assert.deepEqual(Object.keys(rows[0]).sort(), ['answers','consent','id','received_on','study_id'].sort())
+      assert.deepEqual(Object.keys(rows[0].answers).sort(), questions.map(q => q.id).sort())
+    })
+    await t.test('export endpoint denies missing and invalid authorization', async () => {
+      process.env.SURVEY_ADMIN_TOKEN = admin
+      const noAuth = await GET(new NextRequest('https://mesfer.pro/api/research/digital-market-2029'))
+      const badAuth = await GET(new NextRequest('https://mesfer.pro/api/research/digital-market-2029', { headers: { authorization: 'Bearer incorrect' } }))
+      assert.equal(noAuth.status, 401)
+      assert.equal(badAuth.status, 401)
+      assert.equal(authorized('Bearer incorrect', admin), false)
+      assert.equal(authorized('Bearer ' + admin, admin), true)
+      assert.equal(authorized('Bearer tiny', 'tiny'), false)
+    })
+    await t.test('closure rejects saves and leaves both responses and invitation use unchanged', async () => {
+      const other = randomBytes(16).toString('hex')
+      const hash = createHash('sha256').update(other).digest('hex')
+      await db.query('INSERT INTO market_invites (study_id,digest) VALUES ($1,$2)', [study, hash])
+      await db.query('UPDATE market_studies SET collection_open=false WHERE id=$1', [study])
+      assert.equal(await isOpen(db, study, true), false)
+      assert.equal((await saveResponse(db, study, true, { ...body, invite: other })).status, 503)
+      assert.equal((await saveResponse(db, study, false, body)).status, 503)
+      const inv = await db.query('SELECT used FROM market_invites WHERE study_id=$1 AND digest=$2', [study, hash])
+      assert.equal(inv.rows[0].used, false)
+      assert.equal((await exportResponses(db, study)).length, 1)
+      process.env.SURVEY_COLLECTION_OPEN = 'false'
+      const response = await POST(new NextRequest('https://mesfer.pro/api/research/digital-market-2029', {
+        method: 'POST', headers: { origin: 'https://mesfer.pro', 'content-type': 'application/json' }, body: JSON.stringify(body),
+      }))
+      assert.equal(response.status, 503)
+      assert.equal((await exportResponses(db, study)).length, 1)
+    })
+    await t.test('privacy, contact and retention approvals each fail closed', async () => {
+      for (const flag of ['privacy_reviewed', 'contact_verified', 'retention_verified']) {
+        // Strict internal identifier allowlist; no user input used in SQL identifiers.
+        await db.query(`UPDATE market_studies SET collection_open=true, ${flag}=false WHERE id=$1`, [study])
+        assert.equal(await isOpen(db, study, true), false)
+        assert.equal((await saveResponse(db, study, true, body)).status, 503)
+        await db.query(`UPDATE market_studies SET ${flag}=true WHERE id=$1`, [study])
+      }
+    })
+    await t.test('database rate limits enforce quota across concurrent calls', async () => {
+      const checks = await Promise.all(Array.from({ length: 12 }, () => rateLimit(db, study, 4)))
+      assert.equal(checks.filter(Boolean).length, 4)
+    })
+    await t.test('expired batch purge really destroys its responses and invitation digests', async () => {
+      await db.query('UPDATE market_studies SET delete_after=now()-interval \'1 second\' WHERE id=$1', [study])
+      assert.equal((await saveResponse(db, study, true, body)).status, 503)
+      assert.equal(await purgeExpired(db, study), 1)
+      assert.equal((await exportResponses(db, study)).length, 0)
+      assert.equal((await db.query('SELECT 1 FROM market_invites WHERE study_id=$1', [study])).rowCount, 0)
+    })
+    await t.test('final response retention uses 90 days from report publication', async () => {
+      await db.query(
+        `INSERT INTO market_studies (id,phase,collection_open,privacy_reviewed,contact_verified,retention_verified,report_published_at)
+         VALUES ($1,'final',true,true,true,true,now()-interval '91 days')`, [study],
+      )
+      await db.query('INSERT INTO market_invites (study_id,digest) VALUES ($1,$2)', [study, digest])
+      assert.equal(await isOpen(db, study, true), false)
+      assert.equal((await saveResponse(db, study, true, body)).status, 503)
+      assert.equal(await purgeExpired(db, study), 1)
+    })
+  } finally {
+    if (oldOpen === undefined) delete process.env.SURVEY_COLLECTION_OPEN
+    else process.env.SURVEY_COLLECTION_OPEN = oldOpen
+    if (oldAdmin === undefined) delete process.env.SURVEY_ADMIN_TOKEN
+    else process.env.SURVEY_ADMIN_TOKEN = oldAdmin
+    await db.query('DELETE FROM market_studies WHERE id=$1 AND phase IN (\'test\',\'final\')', [study])
+    await db.query('DELETE FROM market_rate_limits WHERE scope=$1', [study])
+    const left = await db.query('SELECT 1 FROM market_responses WHERE study_id=$1', [study])
+    assert.equal(left.rowCount, 0)
+    await db.end()
+  }
+})

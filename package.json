@@ -6,12 +6,18 @@
     "dev": "next dev -p 5000 -H 0.0.0.0",
     "build": "next build",
     "start": "next start -p 5000 -H 0.0.0.0",
-    "lint": "next lint"
+    "lint": "next lint",
+    "test:survey": "tsx --test tests/market-survey.test.mjs",
+    "test:survey:integration": "tsx --test tests/market-survey.integration.test.ts",
+    "survey:admin": "tsx scripts/market-survey-admin.ts"
   },
   "dependencies": {
+    "@types/pg": "^8.23.1",
     "next": "^14.2.0",
+    "pg": "^8.23.1",
     "react": "^18.3.0",
-    "react-dom": "^18.3.0"
+    "react-dom": "^18.3.0",
+    "tsx": "^4.23.15"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",
