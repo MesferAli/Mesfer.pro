@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { randomUUID, timingSafeEqual } from 'node:crypto'
+import { randomUUID, timingSafeEqual, createHash } from 'node:crypto'
 import { validate, version } from '@/lib/market-survey'
 export const runtime='nodejs'
 export const dynamic='force-dynamic'
@@ -14,16 +14,24 @@ async function redis(command:(string|number)[]){
  return data.result
 }
 export async function POST(req:NextRequest){
- if(process.env.SURVEY_COLLECTION_OPEN!=='true'||!process.env.SURVEY_ADMIN_TOKEN||!process.env.SURVEY_REDIS_URL||!process.env.SURVEY_REDIS_TOKEN)return json({error:'closed'},503)
+ if(process.env.SURVEY_COLLECTION_OPEN!=='true'||(process.env.SURVEY_ADMIN_TOKEN||'').length<32||!process.env.SURVEY_REDIS_URL||!process.env.SURVEY_REDIS_TOKEN)return json({error:'closed'},503)
  if(req.headers.get('origin')!==new URL(req.url).origin && req.headers.get('origin')!=='https://mesfer.pro' && req.headers.get('origin')!=='https://www.mesfer.pro')return json({error:'origin'},403)
  try{
  const raw=await req.text()
  if(raw.length>20000)return json({error:'size'},413)
- const b=JSON.parse(raw),answers=validate(b.answers)
+ let b;try{b=JSON.parse(raw)}catch{return json({error:'invalid'},400)}
+ if(!b||typeof b!=='object')return json({error:'invalid'},400)
+ const answers=validate(b.answers)
  if(!answers||b.consent!==true||b.version!==version)return json({error:'invalid'},400)
+ const invite=typeof b.invite==='string'?b.invite.trim():''
+ if(!/^[a-f0-9]{32}$/i.test(invite))return json({error:'invite'},403)
+ const digest=createHash('sha256').update(invite.toLowerCase()).digest('hex')
+ const allowed=(process.env.SURVEY_PILOT_HASHES||'').split(',').map(s=>s.trim())
+ if(!allowed.includes(digest))return json({error:'invite'},403)
  const entry={id:randomUUID(),version,receivedAt:new Date().toISOString(),consent:true,answers}
  // Atomic cap prevents unbounded growth; retained responses must be reviewed privately.
- const result=await redis(['EVAL','if redis.call("LLEN",KEYS[1]) >= 1000 then return 0 end; redis.call("RPUSH",KEYS[1],ARGV[1]); return 1',1,key,JSON.stringify(entry)])
+ const result=await redis(['EVAL','if redis.call("SISMEMBER",KEYS[2],ARGV[2])==1 then return -1 end; if redis.call("LLEN",KEYS[1]) >= 1000 then return 0 end; redis.call("RPUSH",KEYS[1],ARGV[1]); redis.call("SADD",KEYS[2],ARGV[2]); return 1',2,key,key+':used',JSON.stringify(entry),digest])
+ if(result===-1)return json({error:'used'},409)
  if(result!==1)return json({error:'closed'},503)
  return json({saved:true},201)
  }catch{return json({error:'not saved'},503)}
