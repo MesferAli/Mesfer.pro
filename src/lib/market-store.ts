@@ -34,7 +34,7 @@ export async function isOpen(db: Queryable, study: string, enabled: boolean) {
       AND contact_verified AND retention_verified
       AND (delete_after IS NULL OR delete_after>now())
       AND (phase IN ('pilot','test') OR
-        (report_published_at IS NOT NULL AND report_published_at + interval '90 days'>now()))`, [study],
+        (report_published_at IS NULL OR report_published_at + interval '90 days'>now()))`, [study],
   )
   return r.rowCount === 1
 }
@@ -75,8 +75,8 @@ export async function saveResponse(
     const s = r.rows[0]
     if (!s || !s.collection_open || !s.privacy_reviewed || !s.contact_verified || !s.retention_verified ||
         (s.delete_after && new Date(s.delete_after).getTime() <= Date.now()) ||
-        (s.phase === 'final' && (!s.report_published_at ||
-          new Date(s.report_published_at).getTime() + 90 * 86400000 <= Date.now()))) {
+        (s.phase === 'final' && s.report_published_at &&
+          new Date(s.report_published_at).getTime() + 90 * 86400000 <= Date.now())) {
       await client.query('ROLLBACK')
       return { status: 503, code: 'closed' }
     }

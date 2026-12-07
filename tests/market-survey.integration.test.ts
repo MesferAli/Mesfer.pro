@@ -93,15 +93,19 @@ test('isolated PostgreSQL integration checks (test batch deleted in finally)', a
       assert.equal((await exportResponses(db, study)).length, 0)
       assert.equal((await db.query('SELECT 1 FROM market_invites WHERE study_id=$1', [study])).rowCount, 0)
     })
-    await t.test('final response retention uses 90 days from report publication', async () => {
+    await t.test('final collection may precede the report; purge after 90 days from publication', async () => {
       await db.query(
-        `INSERT INTO market_studies (id,phase,collection_open,privacy_reviewed,contact_verified,retention_verified,report_published_at)
-         VALUES ($1,'final',true,true,true,true,now()-interval '91 days')`, [study],
+        `INSERT INTO market_studies (id,phase,collection_open,privacy_reviewed,contact_verified,retention_verified)
+         VALUES ($1,'final',true,true,true,true)`, [study],
       )
       await db.query('INSERT INTO market_invites (study_id,digest) VALUES ($1,$2)', [study, digest])
+      assert.equal(await isOpen(db, study, true), true)
+      assert.equal((await saveResponse(db, study, true, body)).status, 201)
+      await db.query('UPDATE market_studies SET report_published_at=now()-interval \'91 days\' WHERE id=$1', [study])
       assert.equal(await isOpen(db, study, true), false)
       assert.equal((await saveResponse(db, study, true, body)).status, 503)
       assert.equal(await purgeExpired(db, study), 1)
+      assert.equal((await exportResponses(db, study)).length, 0)
     })
   } finally {
     if (oldOpen === undefined) delete process.env.SURVEY_COLLECTION_OPEN
