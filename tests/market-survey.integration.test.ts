@@ -6,8 +6,13 @@ import { marketPool } from '../src/lib/market-db'
 import { authorized, exportResponses, isOpen, purgeExpired, rateLimit, saveResponse } from '../src/lib/market-store'
 import { questions, version } from '../src/lib/market-survey'
 import { GET, POST } from '../src/app/api/research/digital-market-2029/route'
+import { POST as maintenance } from '../src/app/api/research/digital-market-2029/maintenance/route'
+import { marketAuthorized, marketCapability, marketStudyId } from '../src/lib/market-access'
+import { provisionPilot } from '../src/lib/market-provision'
 
 test('isolated PostgreSQL integration checks (test batch deleted in finally)', async (t) => {
+  assert.notEqual(process.env.NODE_ENV, 'production', 'Never run integration tests against production')
+  assert.notEqual(process.env.REPLIT_DEPLOYMENT, '1', 'Never run integration tests in a deployment')
   const db = marketPool()
   const study = 'test-' + randomBytes(12).toString('hex')
   const code = randomBytes(16).toString('hex')
@@ -107,12 +112,69 @@ test('isolated PostgreSQL integration checks (test batch deleted in finally)', a
       assert.equal(await purgeExpired(db, study), 1)
       assert.equal((await exportResponses(db, study)).length, 0)
     })
+    await t.test('private capabilities are scoped by environment and purpose, never public', () => {
+      const saved = process.env.SURVEY_ADMIN_TOKEN
+      delete process.env.SURVEY_ADMIN_TOKEN
+      try {
+        const token = marketCapability('export', 'preview')
+        assert.ok(token && token.length === 64)
+        assert.equal(marketAuthorized('Bearer ' + token, 'export'), true)
+        assert.equal(marketAuthorized('Bearer ' + token, 'maintenance'), false)
+        assert.notEqual(token, marketCapability('export', 'production'))
+        assert.notEqual(token, marketCapability('maintenance', 'preview'))
+        assert.equal(marketStudyId(), version)
+      } finally {
+        if (saved === undefined) delete process.env.SURVEY_ADMIN_TOKEN
+        else process.env.SURVEY_ADMIN_TOKEN = saved
+      }
+    })
+    await t.test('maintenance denies missing, incorrect and export-only credentials without writes', async () => {
+      const before = await db.query('SELECT count(*)::int n FROM market_studies')
+      for (const authorization of ['', 'Bearer wrong', 'Bearer ' + marketCapability('export')]) {
+        const result = await maintenance(new NextRequest('https://mesfer.pro/api/research/digital-market-2029/maintenance?action=purge', {
+          method: 'POST', headers: { authorization },
+        }))
+        assert.equal(result.status, 401)
+      }
+      assert.equal((await db.query('SELECT count(*)::int n FROM market_studies')).rows[0].n, before.rows[0].n)
+    })
+    await t.test('authenticated export succeeds without leaking capabilities or invitations', async () => {
+      // A normal export creates only a rate counter. Remove it only if this test created it.
+      const before = await db.query('SELECT 1 FROM market_rate_limits WHERE scope=$1', ['market:export:global'])
+      try {
+        const result = await GET(new NextRequest('https://mesfer.pro/api/research/digital-market-2029', {
+          headers: { authorization: 'Bearer ' + marketCapability('export') },
+        }))
+        assert.equal(result.status, 200)
+        const payload = JSON.stringify(await result.json())
+        assert.ok(!payload.includes(admin))
+        assert.ok(!payload.includes(code))
+        assert.equal(result.headers.get('cache-control'), 'no-store')
+      } finally {
+        if (!before.rowCount) await db.query('DELETE FROM market_rate_limits WHERE scope=$1', ['market:export:global'])
+      }
+    })
+    await t.test('private provisioning is idempotent and isolated, creates ten unused invitations and stays closed', async () => {
+      assert.equal(await provisionPilot(db, study), true)
+      assert.equal(await provisionPilot(db, study), false)
+      const batch = (await db.query('SELECT * FROM market_studies WHERE id=$1', [study])).rows[0]
+      assert.equal(batch.collection_open, false)
+      assert.equal(batch.privacy_reviewed, false)
+      assert.equal(batch.retention_verified, false)
+      assert.equal(await isOpen(db, study, true), false)
+      assert.equal((await db.query('SELECT 1 FROM market_invites WHERE study_id=$1 AND NOT used', [study])).rowCount, 10)
+      const encrypted = (await db.query('SELECT encrypted_bundle FROM market_invitation_material WHERE study_id=$1', [study])).rows[0].encrypted_bundle
+      assert.equal(encrypted.split('.').length, 3)
+      await db.query('UPDATE market_studies SET delete_after=now()-interval \'1 second\' WHERE id=$1', [study])
+      assert.equal(await purgeExpired(db, study), 1)
+      assert.equal((await db.query('SELECT 1 FROM market_invitation_material WHERE study_id=$1', [study])).rowCount, 0)
+    })
   } finally {
     if (oldOpen === undefined) delete process.env.SURVEY_COLLECTION_OPEN
     else process.env.SURVEY_COLLECTION_OPEN = oldOpen
     if (oldAdmin === undefined) delete process.env.SURVEY_ADMIN_TOKEN
     else process.env.SURVEY_ADMIN_TOKEN = oldAdmin
-    await db.query('DELETE FROM market_studies WHERE id=$1 AND phase IN (\'test\',\'final\')', [study])
+    await db.query('DELETE FROM market_studies WHERE id=$1', [study])
     await db.query('DELETE FROM market_rate_limits WHERE scope=$1', [study])
     const left = await db.query('SELECT 1 FROM market_responses WHERE study_id=$1', [study])
     assert.equal(left.rowCount, 0)

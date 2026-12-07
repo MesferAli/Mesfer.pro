@@ -1,36 +1,27 @@
 // Owner-only local CLI. Never deploy as a public route.
 import { marketPool } from '../src/lib/market-db'
-import { pilotStudy, purgeExpired } from '../src/lib/market-store'
-import { invitationBundle, decryptInvitations } from './generate-market-pilot-codes.mjs'
+import { purgeExpired } from '../src/lib/market-store'
+import { decryptInvitations } from './generate-market-pilot-codes.mjs'
+import { marketCapability, marketScope, marketStudyId } from '../src/lib/market-access'
+import { provisionPilot } from '../src/lib/market-provision'
 
 async function main() {
   const action = process.argv[2]
+  // Capabilities are only ever displayed in an explicit owner-operated TTY.
+  if (action === 'researcher-token' || action === 'maintenance-token') {
+    if (!process.stdout.isTTY) throw new Error('Owner interactive terminal required')
+    const scope = process.argv.includes('--production') ? 'production' : marketScope()
+    const token = marketCapability(action === 'researcher-token' ? 'export' : 'maintenance', scope)
+    if (!token) throw new Error('Private server configuration missing')
+    process.stdout.write(token + '\n')
+    return
+  }
+  const pilotStudy = marketStudyId()
   const db = marketPool()
   try {
     if (action === 'provision') {
-      const secret = process.env.SESSION_SECRET
-      if (!secret || secret.length < 32) throw new Error('Strong server secret missing')
-      const bundle = invitationBundle(secret)
-      const c = await db.connect()
-      try {
-        await c.query('BEGIN')
-        const inserted = await c.query(
-          `INSERT INTO market_studies (id,phase,delete_after) VALUES ($1,'pilot',now()+interval '30 days')
-           ON CONFLICT (id) DO NOTHING RETURNING id`, [pilotStudy],
-        )
-        if (inserted.rowCount) {
-          for (const digest of bundle.digests) await c.query(
-            'INSERT INTO market_invites (study_id,digest) VALUES ($1,$2)', [pilotStudy, digest],
-          )
-          await c.query(
-            'INSERT INTO market_invitation_material (study_id,encrypted_bundle) VALUES ($1,$2)',
-            [pilotStudy, bundle.encrypted],
-          )
-        }
-        await c.query('COMMIT')
-        console.log(inserted.rowCount ? '10 invitations provisioned privately. Collection remains CLOSED.' : 'Pilot already exists; no invitations changed.')
-      } catch { await c.query('ROLLBACK'); throw new Error('Private provisioning failed') }
-      finally { c.release() }
+      const created = await provisionPilot(db, pilotStudy)
+      console.log(created ? '10 invitations provisioned privately. Collection remains CLOSED.' : 'Pilot already exists; no invitations changed.')
     } else if (action === 'purge') {
       const n = await purgeExpired(db)
       console.log(`Expired study batches removed: ${n}. No response content logged.`)
@@ -48,7 +39,7 @@ async function main() {
       // Only an owner running this explicitly in their interactive private terminal sees codes.
       process.stdout.write(codes.join('\n') + '\n')
     } else {
-      console.log('Actions: provision | purge | finish-pilot | download-invitations (owner interactive terminal only)')
+      console.log('Actions: provision | purge | finish-pilot | download-invitations | researcher-token | maintenance-token (tokens: owner interactive terminal only; --production selects production token only, never a database)')
     }
   } finally { await db.end() }
 }

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { marketPool } from '@/lib/market-db'
-import { authorized, exportResponses, isOpen, productionStudy, purgeExpired, rateLimit, saveResponse } from '@/lib/market-store'
+import { exportResponses, isOpen, purgeExpired, rateLimit, saveResponse } from '@/lib/market-store'
+import { marketAuthorized, marketCapability, marketStudyId } from '@/lib/market-access'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -8,7 +9,7 @@ const json = (value: unknown, status = 200) => NextResponse.json(value, {
   status, headers: { 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex, nofollow' },
 })
 const enabled = () => process.env.SURVEY_COLLECTION_OPEN === 'true'
-  && (process.env.SURVEY_ADMIN_TOKEN || '').length >= 32
+  && Boolean(marketCapability('export'))
 
 export async function POST(req: NextRequest) {
   if (!enabled()) return json({ error: 'closed' }, 503)
@@ -18,6 +19,7 @@ export async function POST(req: NextRequest) {
   }
   if (!req.headers.get('content-type')?.startsWith('application/json')) return json({ error: 'invalid' }, 415)
   try {
+    const productionStudy = marketStudyId()
     const db = marketPool()
     if (!await rateLimit(db, 'market:submit:global', 60)) return json({ error: 'limited' }, 429)
     await purgeExpired(db, productionStudy)
@@ -43,10 +45,11 @@ export async function POST(req: NextRequest) {
 
 export async function GET(req: NextRequest) {
   // Require credentials before touching the database; never return private rows publicly.
-  if (!authorized(req.headers.get('authorization'), process.env.SURVEY_ADMIN_TOKEN)) {
+  if (!marketAuthorized(req.headers.get('authorization'), 'export')) {
     return json({ error: 'unauthorized' }, 401)
   }
   try {
+    const productionStudy = marketStudyId()
     const db = marketPool()
     if (!await rateLimit(db, 'market:export:global', 5)) return json({ error: 'limited' }, 429)
     await purgeExpired(db, productionStudy)
