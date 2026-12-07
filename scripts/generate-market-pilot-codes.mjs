@@ -1,0 +1,10 @@
+import {randomBytes,createHash} from 'node:crypto'
+const n=Number(process.argv[2]||10)
+if(!Number.isInteger(n)||n<1||n>200)throw new Error('Choose 1–200 codes')
+const codes=Array.from({length:n},()=>randomBytes(16).toString('hex'))
+console.log('PRIVATE INVITATION CODES — distribute individually, never commit:')
+console.log(codes.join('\n'))
+console.log('\nSURVEY_PILOT_HASHES (hosting secret):')
+console.log(codes.map(c=>createHash('sha256').update(c).digest('hex')).join(','))
+console.log('\nSURVEY_ADMIN_TOKEN (hosting secret):')
+console.log(randomBytes(32).toString('hex'))
